@@ -5751,6 +5751,9 @@ QVariantMap SymbolParser::parseFileAnalysis(const QString &path) const
     if (language == QStringLiteral("json")) {
         return finalizeResult(parseJson(path, text), QStringLiteral("heuristic"));
     }
+    if (language == QStringLiteral("requirements")) {
+        return finalizeResult(parseRequirements(path, text), QStringLiteral("heuristic"));
+    }
     if (language == QStringLiteral("python")) {
         return analyseWithAst(language,
                               [&] { return parsePythonTreeSitter(path, text); },
@@ -14441,10 +14444,115 @@ QVariantMap SymbolParser::parseJson(const QString &path, const QString &text) co
     return result;
 }
 
+QVariantMap SymbolParser::parseRequirements(const QString &path, const QString &text) const
+{
+    QVariantMap result = makeResultSkeleton(path, QFileInfo(path).fileName(), QStringLiteral("requirements"));
+    QVariantList dependencies;
+    QSet<QString> visited;
+
+    // requirements files are intentionally parsed as text rather than with a
+    // packaging library: the engine must remain offline and tolerate partial
+    // hand-edited files. Includes are followed relative to their containing
+    // file and the visited set makes recursive include cycles harmless.
+    std::function<void(const QString &, const QString &)> collect;
+    collect = [&](const QString &sourcePath, const QString &sourceText) {
+        const QString absoluteSource = QFileInfo(sourcePath).absoluteFilePath();
+        if (visited.contains(absoluteSource)) {
+            return;
+        }
+        visited.insert(absoluteSource);
+        const QDir sourceDir = QFileInfo(absoluteSource).dir();
+        const QStringList lines = sourceText.split(QLatin1Char('\n'));
+        for (int index = 0; index < lines.size(); ++index) {
+            const int line = index + 1;
+            const QString raw = lines.at(index);
+            QString value = raw.trimmed();
+            if (value.isEmpty() || value.startsWith(QLatin1Char('#'))) {
+                continue;
+            }
+            // A comment starts after whitespace; retain URL fragments such as
+            // #egg=package in direct references.
+            value.remove(QRegularExpression(QStringLiteral(R"(\s+#.*$)")));
+            value = value.trimmed();
+            if (value.isEmpty()) {
+                continue;
+            }
+
+            static const QRegularExpression includePattern(
+                QStringLiteral(R"(^(?:-r|--requirement)\s+(.+)$)"),
+                QRegularExpression::CaseInsensitiveOption);
+            const QRegularExpressionMatch include = includePattern.match(value);
+            if (include.hasMatch()) {
+                const QString requested = include.captured(1).trimmed();
+                const QString includedPath = QFileInfo(sourceDir.filePath(requested)).absoluteFilePath();
+                QVariantMap item = makeSourceContextItem(absoluteSource, QStringLiteral("requirements"), line,
+                                                         raw.trimmed(), QStringLiteral("included requirements file"));
+                item.insert(QStringLiteral("target"), requested);
+                item.insert(QStringLiteral("type"), QStringLiteral("include"));
+                item.insert(QStringLiteral("label"), requested);
+                item.insert(QStringLiteral("path"), includedPath);
+                item.insert(QStringLiteral("exists"), QFileInfo(includedPath).isFile());
+                dependencies.append(item);
+                QFile included(includedPath);
+                if (included.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                    collect(includedPath, QString::fromUtf8(included.readAll()));
+                }
+                continue;
+            }
+            QString requirementValue = value;
+            requirementValue.remove(QRegularExpression(QStringLiteral(R"(^(?:-e|--editable)\s+)"),
+                                                        QRegularExpression::CaseInsensitiveOption));
+            static const QRegularExpression eggPattern(QStringLiteral(R"(#egg=([A-Za-z0-9][A-Za-z0-9._-]*))"),
+                                                        QRegularExpression::CaseInsensitiveOption);
+            const QRegularExpressionMatch egg = eggPattern.match(requirementValue);
+            static const QRegularExpression requirementPattern(
+                QStringLiteral(R"(^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?(.*)$)"));
+            QRegularExpressionMatch requirement = requirementPattern.match(requirementValue);
+            QString package;
+            QString detail;
+            if (egg.hasMatch()) {
+                package = egg.captured(1);
+                detail = value;
+            } else if (requirement.hasMatch() && !requirementValue.startsWith(QLatin1Char('-'))) {
+                package = requirement.captured(1);
+                detail = requirement.captured(2).trimmed();
+            } else {
+                continue; // options such as --index-url and editable local paths without #egg
+            }
+            if (package.isEmpty()) {
+                continue;
+            }
+            QVariantMap item = makeSourceContextItem(absoluteSource, QStringLiteral("requirements"), line,
+                                                     raw.trimmed(), detail);
+            item.insert(QStringLiteral("target"), package);
+            item.insert(QStringLiteral("package"), package);
+            item.insert(QStringLiteral("type"), QStringLiteral("requirement"));
+            item.insert(QStringLiteral("label"), package);
+            item.insert(QStringLiteral("path"), QString());
+            item.insert(QStringLiteral("exists"), true);
+            dependencies.append(item);
+        }
+    };
+
+    collect(path, text);
+    result.insert(QStringLiteral("dependencies"), dependencies);
+    result.insert(QStringLiteral("relatedFiles"), findRelatedFiles(path));
+    result.insert(QStringLiteral("summary"), QStringLiteral("%1 requirements (%2 file%3)")
+                                      .arg(std::count_if(dependencies.cbegin(), dependencies.cend(), [](const QVariant &entry) {
+                                          return entry.toMap().value(QStringLiteral("type")).toString() == QStringLiteral("requirement");
+                                      }))
+                                      .arg(visited.size()).arg(visited.size() == 1 ? QString() : QStringLiteral("s")));
+    return result;
+}
+
 QString SymbolParser::detectLanguage(const QString &path)
 {
-    if (QFileInfo(path).fileName() == QStringLiteral("package.json")) {
+    const QString fileName = QFileInfo(path).fileName().toLower();
+    if (fileName == QStringLiteral("package.json")) {
         return QStringLiteral("json");
+    }
+    if (fileName == QStringLiteral("requirements.txt")) {
+        return QStringLiteral("requirements");
     }
     const QString suffix = QFileInfo(path).suffix().toLower();
     if (suffix == QStringLiteral("php")) {

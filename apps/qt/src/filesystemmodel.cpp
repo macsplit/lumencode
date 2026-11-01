@@ -533,8 +533,7 @@ FileSystemModel::Node *FileSystemModel::scanDirectory(const QString &path, Node 
             continue;
         }
 
-        const QString suffix = entry.suffix().toLower();
-        if (!shouldIncludeFile(suffix)) {
+        if (!shouldIncludeFile(entry)) {
             continue;
         }
 
@@ -686,6 +685,9 @@ QString FileSystemModel::detectFileType(const QString &path, bool isDir)
     if (QFileInfo(path).fileName() == QStringLiteral("package.json")) {
         return QStringLiteral("package");
     }
+    if (QFileInfo(path).fileName().compare(QStringLiteral("requirements.txt"), Qt::CaseInsensitive) == 0) {
+        return QStringLiteral("requirements");
+    }
     if (suffix == QStringLiteral("json")) {
         return QStringLiteral("json");
     }
@@ -707,8 +709,11 @@ bool FileSystemModel::shouldIgnoreDirectory(const QString &name)
         || lower == QStringLiteral("deriveddata");
 }
 
-bool FileSystemModel::shouldIncludeFile(const QString &suffix)
+bool FileSystemModel::shouldIncludeFile(const QFileInfo &info)
 {
+    if (info.fileName().compare(QStringLiteral("requirements.txt"), Qt::CaseInsensitive) == 0) {
+        return true;
+    }
     static const QSet<QString> allowed = {
         QStringLiteral("js"),
         QStringLiteral("mjs"),
@@ -755,7 +760,7 @@ bool FileSystemModel::shouldIncludeFile(const QString &suffix)
         QStringLiteral("bash"),
         QStringLiteral("zsh"),
     };
-    return allowed.contains(suffix);
+    return allowed.contains(info.suffix().toLower());
 }
 
 QVariantMap FileSystemModel::collectStats() const

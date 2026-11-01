@@ -129,6 +129,9 @@ QQuickItem *findItem(QQuickItem *from, const QString &objectName)
 
 bool isSupported(const QString &path)
 {
+    if (QFileInfo(path).fileName().compare(QStringLiteral("requirements.txt"), Qt::CaseInsensitive) == 0) {
+        return true;
+    }
     static const QSet<QString> suffixes = {
         QStringLiteral("php"), QStringLiteral("js"), QStringLiteral("ts"), QStringLiteral("tsx"), QStringLiteral("jsx"),
         QStringLiteral("py"), QStringLiteral("java"), QStringLiteral("cs"), QStringLiteral("rs"), QStringLiteral("swift"),
@@ -392,6 +395,51 @@ int main(int argc, char *argv[])
         }
         render(app, engine);
         const QVariantMap fileData = controller->selectedFileData();
+
+        // Requirements use dependencies rather than source-code symbols. Verify
+        // their master/detail projection with the same live QML used by users:
+        // an unused package explains the empty evidence, while a used package
+        // scopes the detail list to the selected requirement.
+        if (fileData.value(QStringLiteral("language")).toString() == QStringLiteral("requirements")) {
+            const QVariantList dependencies = fileData.value(QStringLiteral("dependencies")).toList();
+            QVariantMap unused;
+            QVariantMap used;
+            for (const QVariant &entry : dependencies) {
+                const QVariantMap dependency = entry.toMap();
+                if (dependency.value(QStringLiteral("label")).toString() == QStringLiteral("unused-package")) {
+                    unused = dependency;
+                } else if (dependency.value(QStringLiteral("label")).toString() == QStringLiteral("requests")) {
+                    used = dependency;
+                }
+            }
+            if (!unused.isEmpty() && !used.isEmpty()) {
+                controller->selectSymbolByData(unused);
+                waitForAnalysis(controller);
+                render(app, engine);
+                QVariant unusedDetail;
+                const bool unusedDetailInvoked = QMetaObject::invokeMethod(engine.rootObjects().first(), "requirementsDetailItems",
+                                                                            Q_RETURN_ARG(QVariant, unusedDetail));
+                if (!unusedDetailInvoked || controller->selectedSymbol().value(QStringLiteral("type")).toString() != QStringLiteral("requirement")
+                    || !controller->selectedSymbol().value(QStringLiteral("usedBy")).toList().isEmpty()
+                    || unusedDetail.toList().size() != 1
+                    || unusedDetail.toList().first().toMap().value(QStringLiteral("label")).toString() != QStringLiteral("unused-package")) {
+                    std::fprintf(stderr, "REQUIREMENTS: unused dependency did not explain its empty direct-import evidence\n");
+                    ++timeouts;
+                }
+
+                controller->selectSymbolByData(used);
+                waitForAnalysis(controller);
+                render(app, engine);
+                QVariant usedDetail;
+                const bool usedDetailInvoked = QMetaObject::invokeMethod(engine.rootObjects().first(), "requirementsDetailItems",
+                                                                          Q_RETURN_ARG(QVariant, usedDetail));
+                if (!usedDetailInvoked || usedDetail.toList().size() != 1
+                    || usedDetail.toList().first().toMap().value(QStringLiteral("label")).toString() != QStringLiteral("requests")) {
+                    std::fprintf(stderr, "REQUIREMENTS: selected dependency did not scope the detail pane\n");
+                    ++timeouts;
+                }
+            }
+        }
 
         QVariantList targetsToSelect;
         std::function<void(const QVariantList &, int)> collectSymbols = [&](const QVariantList &symbols, int depth) {

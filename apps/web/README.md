@@ -140,6 +140,20 @@ the browser, stops the origin server, relaunches the same profile offline and
 analyses newly generated source. The operating-system folder picker and its
 permission dialog are **not** covered by the injected-picker test.
 
+Before publishing, and again after publishing to an HTTPS origin, verify that
+the generated JavaScript glue and WebAssembly binary are a matched pair:
+
+```sh
+python3 tools/verify_web_deployment.py \
+  --web-root /tmp/lumencode-web-build/web \
+  --url https://lumencode.app/web/
+```
+
+The check instantiates the staged worker/node engine and compares the staged
+`engine.js`, `engine.wasm`, version marker and service worker hashes with the
+published assets. It prevents a partial upload from pairing a new binary with
+old Emscripten glue.
+
 Persistent-cache checks cover worker/page restarts, changed neighbours, edits with
 unchanged size/mtime on imports, added/deleted files, simulated engine-version
 changes, denied storage, bounded retention and clearing saved state:
@@ -184,9 +198,9 @@ complete browser restart with the origin server stopped and networking disabled.
 - The fixture measurements are not large-project memory/performance guarantees.
 - Full corpus/damage/index comparisons, browser matrix testing, native permission
   prompts, interrupted-update/storage-loss checks and user acceptance remain.
-- The application has not been deployed to the public website. Before publishing
-  a distributable bundle, include the linked Qt/runtime license notices and source
-  availability alongside the existing project and grammar notices.
+- The application is deployed at `https://lumencode.app/web/`. Before publishing
+  another distributable bundle, include the linked Qt/runtime license notices and
+  source availability alongside the existing project and grammar notices.
 
 See the [feasibility roadmap](../../docs/web/offline-pwa-feasibility.md) and
 [prototype status](../../docs/web/offline-pwa-status.md).

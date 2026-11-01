@@ -1,0 +1,6 @@
+# Application dependencies
+requests>=2.31
+-r requirements-dev.txt
+-e git+https://example.invalid/helpers.git#egg=dev-helper
+direct-package @ https://example.invalid/direct-package.whl
+unused-package==1.0

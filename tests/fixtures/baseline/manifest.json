@@ -865,6 +865,38 @@
       }
     },
     {
+      "name": "python_requirements_recursive",
+      "root": "tests/fixtures/baseline/python_requirements",
+      "file": "requirements.txt",
+      "expectations": [],
+      "file_expectations": {
+        "dependencies": 6,
+        "analysis_source_mode": "heuristic",
+        "analysis_confidence": "medium"
+      },
+      "dependency_expectations": [
+        {
+          "label": "requests",
+          "used_by": 1,
+          "used_by_snippets": [
+            "import requests.sessions"
+          ]
+        },
+        {
+          "label": "rich",
+          "source_file": "requirements-dev.txt",
+          "used_by": 1,
+          "used_by_snippets": [
+            "from rich.console import Console"
+          ]
+        },
+        {
+          "label": "unused-package",
+          "used_by": 0
+        }
+      ]
+    },
+    {
       "name": "python_return_paths",
       "root": "tests/fixtures/baseline/python_returns",
       "file": "returns.py",

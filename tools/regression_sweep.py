@@ -81,6 +81,21 @@ def run_selected_file_state(root: Path, file_path: Path, polls: int = 8) -> dict
     return run_cli_commands(commands)
 
 
+def run_indexed_file_state(root: Path, file_path: Path) -> dict:
+    """Use the CLI's one-shot path, which waits for project indexing to settle."""
+    proc = subprocess.run(
+        [str(CLI_PATH), str(root), "--path", str(file_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"indexed selection failed rc={proc.returncode}: {proc.stderr.strip()}")
+    return json.loads(proc.stdout)
+
+
 def relative_parts(path: Path) -> tuple[str, ...]:
     return path.relative_to(CODE_ROOT).parts
 
@@ -611,16 +626,18 @@ def inspect_fixture_case(case: dict, issues: list[dict]) -> None:
         return
 
     expected_symbols = case.get("expectations", [])
-    needs_augmented_state = any(expectation.get("calls") or expectation.get("calledBy")
-                                for expectation in expected_symbols)
+    dependency_expectations = case.get("dependency_expectations", []) or []
+    needs_augmented_state = bool(dependency_expectations) or any(expectation.get("calls") or expectation.get("calledBy")
+                                                                   for expectation in expected_symbols)
     if needs_augmented_state:
         try:
-            state = run_selected_file_state(root, file_path)
+            state = run_indexed_file_state(root, file_path) if dependency_expectations else run_selected_file_state(root, file_path)
             selected_file_data = state.get("selectedFileData", {}) or {}
-            if selected_file_data.get("symbols"):
+            if selected_file_data:
                 parsed = selected_file_data
-        except Exception:
-            pass
+        except Exception as exc:
+            if dependency_expectations:
+                add_issue(issues, "fixture_indexed_selection_failure", file_path, case=case_name, message=str(exc))
 
     validate_analysis_contract(parsed, file_path, issues, context=f"fixture:{case_name}")
 
@@ -659,6 +676,30 @@ def inspect_fixture_case(case: dict, issues: list[dict]) -> None:
         actual = len(parsed.get("dependencies", []) or [])
         if actual < int(file_expectations["dependencies"]):
             add_issue(issues, "fixture_missing_dependencies", file_path, case=case_name, expected=file_expectations["dependencies"], actual=actual)
+
+    for expectation in dependency_expectations:
+        label = expectation.get("label", "")
+        dependency = next((entry for entry in (parsed.get("dependencies", []) or [])
+                           if entry.get("label") == label), None)
+        if not dependency:
+            add_issue(issues, "fixture_missing_dependency", file_path, case=case_name, label=label)
+            continue
+        if "used_by" in expectation:
+            actual = int(dependency.get("usedByCount", 0) or 0)
+            if actual != int(expectation["used_by"]):
+                add_issue(issues, "fixture_wrong_dependency_usage_count", file_path, case=case_name,
+                          label=label, expected=expectation["used_by"], actual=actual)
+        if "used_by_snippets" in expectation:
+            actual = {entry.get("snippet", "") for entry in (dependency.get("usedBy", []) or [])}
+            missing = [snippet for snippet in expectation["used_by_snippets"] if snippet not in actual]
+            if missing:
+                add_issue(issues, "fixture_missing_dependency_usage_snippet", file_path, case=case_name,
+                          label=label, missing=missing, actual=sorted(actual))
+        if "source_file" in expectation:
+            actual = Path(dependency.get("sourcePath", "")).name
+            if actual != expectation["source_file"]:
+                add_issue(issues, "fixture_wrong_dependency_source", file_path, case=case_name,
+                          label=label, expected=expectation["source_file"], actual=actual)
 
     if "routes" in file_expectations:
         actual = len(parsed.get("routes", []) or [])
@@ -794,14 +835,20 @@ def load_fixture_cases(manifest_path: Path) -> list[dict]:
 
 
 def main() -> int:
+    global CLI_PATH
     parser = argparse.ArgumentParser(description="Run lumencode regression probes across sampled projects.")
     parser.add_argument("--limit-per-project", type=int, default=6)
     parser.add_argument("--max-files", type=int, default=100)
     parser.add_argument("--fixture-manifest", type=Path, default=DEFAULT_FIXTURE_MANIFEST)
+    parser.add_argument("--cli", type=Path, default=CLI_PATH,
+                        help="lumencode-cli executable (default: build/bin/lumencode-cli)")
     parser.add_argument("--fixtures-only", action="store_true")
     parser.add_argument("--corpus-root", type=Path, default=None,
                         help="project tree to sample (default: $LUMENCODE_CORPUS or /home/user/Code)")
     args = parser.parse_args()
+    CLI_PATH = args.cli.resolve()
+    if not CLI_PATH.is_file():
+        parser.error(f"CLI executable not found: {CLI_PATH}")
 
     global CODE_ROOT
     if args.corpus_root is not None:

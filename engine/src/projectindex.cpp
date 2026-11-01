@@ -30,7 +30,7 @@ namespace ProjectIndex {
 
 namespace {
 
-constexpr int kCacheVersion = 3;
+constexpr int kCacheVersion = 5;
 constexpr qint64 kMaxIndexedFileBytes = 2 * 1024 * 1024;
 constexpr int kMaxListedCallers = 400;
 
@@ -260,7 +260,9 @@ QStringList candidateFiles(const QString &root, int maxFiles)
                 if (!isSkippedDirectory(entry.fileName())) {
                     walk(entry.absoluteFilePath(), depth + 1);
                 }
-            } else if (indexedSuffixes().contains(entry.suffix().toLower()) && entry.size() <= kMaxIndexedFileBytes
+            } else if ((indexedSuffixes().contains(entry.suffix().toLower())
+                        || entry.fileName().compare(QStringLiteral("requirements.txt"), Qt::CaseInsensitive) == 0)
+                       && entry.size() <= kMaxIndexedFileBytes
                        && !entry.fileName().contains(QStringLiteral(".min."))) {
                 files.append(entry.absoluteFilePath());
             }
@@ -363,6 +365,8 @@ FileFacts factsFromAnalysis(const QVariantMap &analysis, qint64 size, qint64 mod
         const QVariantMap dependency = entry.toMap();
         Import import;
         import.target = dependency.value(QStringLiteral("target")).toString();
+        import.line = dependency.value(QStringLiteral("line")).toInt();
+        import.snippet = dependency.value(QStringLiteral("snippet")).toString();
         const QString resolved = dependency.value(QStringLiteral("path")).toString();
         if (!resolved.isEmpty() && QFileInfo(resolved).isFile()) {
             import.path = QFileInfo(resolved).absoluteFilePath();
@@ -375,7 +379,8 @@ FileFacts factsFromAnalysis(const QVariantMap &analysis, qint64 size, qint64 mod
                 import.bindings.insert(local, imported.isEmpty() ? local : imported);
             }
         }
-        if (!import.path.isEmpty() || !import.bindings.isEmpty()) {
+        if (!import.target.isEmpty() && (dependency.value(QStringLiteral("type")).toString() == QStringLiteral("import")
+                                        || !import.path.isEmpty() || !import.bindings.isEmpty())) {
             facts.imports.append(import);
         }
     }
@@ -443,6 +448,7 @@ QVariantMap factsToVariant(const FileFacts &facts)
             bindings.insert(it.key(), it.value());
         }
         imports.append(QVariantMap{{QStringLiteral("t"), import.target}, {QStringLiteral("p"), import.path},
+                                   {QStringLiteral("l"), import.line}, {QStringLiteral("x"), import.snippet},
                                    {QStringLiteral("b"), bindings}});
     }
     map.insert(QStringLiteral("imports"), imports);
@@ -499,6 +505,8 @@ FileFacts factsFromVariant(const QVariantMap &map)
         Import import;
         import.target = item.value(QStringLiteral("t")).toString();
         import.path = item.value(QStringLiteral("p")).toString();
+        import.line = item.value(QStringLiteral("l")).toInt();
+        import.snippet = item.value(QStringLiteral("x")).toString();
         const QVariantMap bindings = item.value(QStringLiteral("b")).toMap();
         for (auto it = bindings.cbegin(); it != bindings.cend(); ++it) {
             import.bindings.insert(it.key(), it.value().toString());
@@ -1510,6 +1518,77 @@ QVariantMap augmentAnalysis(const QVariantMap &analysis, const SnapshotPtr &snap
     const QString path = QFileInfo(analysis.value(QStringLiteral("path")).toString()).absoluteFilePath();
     const QFileInfo info(path);
     const FileFacts live = factsFromAnalysis(analysis, info.size(), info.lastModified().toMSecsSinceEpoch());
+
+    // A requirements distribution and its import package are not guaranteed
+    // to share a name (Pillow/PIL is a well-known counterexample). Keep this
+    // offline matching conservative: PEP 503-style normalization plus the
+    // top-level imported module gives useful links without asserting certainty.
+    if (live.language == QStringLiteral("requirements")) {
+        auto normalizedPackage = [](QString value) {
+            value = value.section(QLatin1Char('.'), 0, 0).toLower();
+            value.replace(QRegularExpression(QStringLiteral("[-_.]+")), QStringLiteral("-"));
+            return value;
+        };
+        QVariantList dependencies = analysis.value(QStringLiteral("dependencies")).toList();
+        for (int index = 0; index < dependencies.size(); ++index) {
+            QVariantMap dependency = dependencies.at(index).toMap();
+            if (dependency.value(QStringLiteral("type")).toString() != QStringLiteral("requirement")) {
+                continue;
+            }
+            const QString package = normalizedPackage(dependency.value(QStringLiteral("package"), dependency.value(QStringLiteral("target"))).toString());
+            if (package.isEmpty()) {
+                continue;
+            }
+            QVariantList usedBy;
+            QSet<QString> seen;
+            for (auto file = snapshot->files.cbegin(); file != snapshot->files.cend(); ++file) {
+                if (file->language != QStringLiteral("python")) {
+                    continue;
+                }
+                for (const Import &import : file->imports) {
+                    if (normalizedPackage(import.target) != package) {
+                        continue;
+                    }
+                    const QString key = file->path + QLatin1Char('|') + QString::number(import.line) + QLatin1Char('|') + import.target;
+                    if (seen.contains(key)) {
+                        continue;
+                    }
+                    seen.insert(key);
+                    usedBy.append(QVariantMap{
+                        {QStringLiteral("kind"), QStringLiteral("import")},
+                        {QStringLiteral("name"), QFileInfo(file->path).fileName()},
+                        {QStringLiteral("label"), QFileInfo(file->path).fileName()},
+                        {QStringLiteral("target"), import.target},
+                        {QStringLiteral("path"), file->path},
+                        {QStringLiteral("sourcePath"), file->path},
+                        {QStringLiteral("sourceLanguage"), QStringLiteral("python")},
+                        {QStringLiteral("line"), import.line},
+                        {QStringLiteral("snippet"), import.snippet},
+                        {QStringLiteral("snippetKind"), QStringLiteral("line_excerpt")},
+                        {QStringLiteral("detail"), QStringLiteral("imports %1 (heuristic package match)").arg(import.target)},
+                        {QStringLiteral("sourceMode"), QStringLiteral("heuristic")},
+                        {QStringLiteral("confidence"), QStringLiteral("medium")},
+                        {QStringLiteral("exists"), true},
+                    });
+                }
+            }
+            std::sort(usedBy.begin(), usedBy.end(), [](const QVariant &left, const QVariant &right) {
+                const QVariantMap a = left.toMap();
+                const QVariantMap b = right.toMap();
+                const QString aPath = a.value(QStringLiteral("path")).toString();
+                const QString bPath = b.value(QStringLiteral("path")).toString();
+                const int aLine = a.value(QStringLiteral("line")).toInt();
+                const int bLine = b.value(QStringLiteral("line")).toInt();
+                return std::make_tuple(aPath, aLine) < std::make_tuple(bPath, bLine);
+            });
+            dependency.insert(QStringLiteral("usedBy"), usedBy);
+            dependency.insert(QStringLiteral("usedByCount"), usedBy.size());
+            dependencies[index] = dependency;
+        }
+        QVariantMap augmented = analysis;
+        augmented.insert(QStringLiteral("dependencies"), dependencies);
+        return augmented;
+    }
 
     // Outgoing: resolve this file's current call sites against the index.
     QHash<QString, QVector<Edge>> outgoing;

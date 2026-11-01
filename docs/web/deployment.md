@@ -1,8 +1,10 @@
 # Website and downloads
 
-The public website is tracked in root `web/`. The live directory
-`nuc:/var/www/lumencode` is a deployed copy, not a Git checkout. From the current
-Mac, reach nuc through Kubuntu (`ssh kubuntu`, then `ssh nuc`).
+The public marketing and download site is tracked in root `web/`; the browser
+application is built from `apps/web/` and is served at
+`https://lumencode.app/web/`. The live directory `nuc:/var/www/lumencode` is a
+deployed copy, not a Git checkout. From the current Mac, reach nuc through
+Kubuntu (`ssh kubuntu`, then `ssh nuc`).
 
 The 18 October 2026 refresh preserves the static dark page and Linux install
 flow. Version 0.1.0 is published on [GitHub](https://github.com/macsplit/lumencode/releases/tag/v0.1.0)
@@ -93,9 +95,11 @@ Raw build, signature, browser and GUI reports are retained under
 
 Back up the current live directory outside the web root. Copy the prepared
 repository objects first, then refs and signed summary, and copy the explicit
-website files with `index.html` last. Ensure static files are web-readable (0644),
-including assets copied from Windows over SSH. Preserve old assets and repository objects;
-do not run a broad `rsync --delete`. Verify the public HTTPS page and downloads.
+website files with `index.html` last. Deploy the generated browser application
+to the live `web/` subdirectory, independently of the root marketing files.
+Ensure static files are web-readable (0644), including assets copied from Windows
+over SSH. Preserve old assets and repository objects; do not run a broad
+`rsync --delete`. Verify the public HTTPS page, `/web/` application and downloads.
 
 The legacy `tools/deploy-web.sh` also rewrites nginx and combines signing with
 broad directory synchronization; it was not used for this focused file-only

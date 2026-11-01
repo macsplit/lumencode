@@ -56,6 +56,7 @@ private:
     QVariantMap parseHtml(const QString &path, const QString &text) const;
     QVariantMap parseCss(const QString &path, const QString &text) const;
     QVariantMap parseJson(const QString &path, const QString &text) const;
+    QVariantMap parseRequirements(const QString &path, const QString &text) const;
 
     static QString detectLanguage(const QString &path);
     static QVariantMap makeSymbol(const QString &kind, const QString &name, int line,

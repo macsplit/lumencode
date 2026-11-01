@@ -52,6 +52,8 @@ struct Import
 {
     QString target;
     QString path; // resolved local file, if any
+    int line = 0; // import statement, retained for manifest usage links
+    QString snippet; // source import statement, retained for usage inspection
     QHash<QString, QString> bindings; // local name -> imported name ('*' / 'default' for whole-module)
 };
 

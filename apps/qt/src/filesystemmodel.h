@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QAbstractItemModel>
+#include <QFileInfo>
 #include <QHash>
 #include <QSet>
 #include <QString>
@@ -73,6 +74,6 @@ private:
     Node *appendSyntheticChild(Node *parent, const QString &name, const QString &suffixTag, bool isDir = false);
     static QString detectFileType(const QString &path, bool isDir);
     static bool shouldIgnoreDirectory(const QString &name);
-    static bool shouldIncludeFile(const QString &suffix);
+    static bool shouldIncludeFile(const QFileInfo &info);
     Node *nodeForIndex(const QModelIndex &index) const;
 };

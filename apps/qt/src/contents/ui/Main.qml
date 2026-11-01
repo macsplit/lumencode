@@ -179,6 +179,33 @@ Kirigami.ApplicationWindow {
         return relative;
     }
 
+    // Requirements are dependencies rather than source-language symbols, but
+    // they are still useful line-addressable navigation items. Keep this UI
+    // projection here so the analysis model keeps that semantic distinction.
+    function requirementsNavigationItems() {
+        var items = project.selectedFileData.dependencies || []
+        return items.filter(function(item) {
+            return item.type === "requirement" || item.type === "include"
+        })
+    }
+
+    // In a requirements file, the middle-pane item is the active detail
+    // context. With no such selection, retain the useful file-wide overview.
+    function requirementsDetailItems() {
+        var selected = project.selectedSymbol || {}
+        if ((project.selectedFileData.language || "") === "requirements"
+                && (selected.type === "requirement" || selected.type === "include")) {
+            return [selected]
+        }
+        return project.selectedFileData.dependencies || []
+    }
+
+    function hasRequirementsDetailSelection() {
+        var selected = project.selectedSymbol || {}
+        return (project.selectedFileData.language || "") === "requirements"
+                && (selected.type === "requirement" || selected.type === "include")
+    }
+
     function openProject(path) {
         if (!path || path === "") {
             return;
@@ -710,7 +737,9 @@ Kirigami.ApplicationWindow {
                                 Layout.fillWidth: true
 
                                 Kirigami.Heading {
-                                    text: "Overview"
+                                    text: (project.selectedFileData.language || "") === "requirements"
+                                          ? "Requirements"
+                                          : "Overview"
                                     level: 2
                                 }
 
@@ -773,6 +802,7 @@ Kirigami.ApplicationWindow {
                             ListView {
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
+                                visible: (project.selectedFileData.language || "") !== "requirements"
                                 clip: true
                                 spacing: root.compactSpacing
                                 model: project.selectedFileData.symbols || []
@@ -838,6 +868,89 @@ Kirigami.ApplicationWindow {
                                     }
 
                                     id: parentCard
+                                }
+                            }
+
+                            ListView {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                visible: (project.selectedFileData.language || "") === "requirements"
+                                clip: true
+                                spacing: root.compactSpacing
+                                model: root.requirementsNavigationItems()
+
+                                delegate: Kirigami.AbstractCard {
+                                    required property var modelData
+                                    width: ListView.view.width
+                                    onClicked: project.selectSymbolByData(modelData)
+                                    hoverEnabled: true
+
+                                    contentItem: ColumnLayout {
+                                        spacing: root.compactRowSpacing
+
+                                        Rectangle {
+                                            Layout.fillWidth: true
+                                            radius: Math.round(Kirigami.Units.smallSpacing * 0.8)
+                                            color: requirementCard.hovered ? "#1a2330" : "transparent"
+                                            border.width: 1
+                                            border.color: requirementCard.hovered ? Kirigami.Theme.highlightColor : "#243041"
+                                            implicitHeight: requirementRow.implicitHeight + Kirigami.Units.smallSpacing
+
+                                            RowLayout {
+                                                id: requirementRow
+                                                anchors.fill: parent
+                                                anchors.leftMargin: Kirigami.Units.smallSpacing
+                                                anchors.rightMargin: Kirigami.Units.smallSpacing
+                                                spacing: root.compactRowSpacing
+
+                                                Label {
+                                                    text: modelData.type === "include" ? "include" : "requirement"
+                                                    color: Kirigami.Theme.highlightColor
+                                                    font.pointSize: root.compactSmallFontSize
+                                                }
+
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    text: modelData.label || modelData.target || "requirement"
+                                                    font.bold: true
+                                                    elide: Text.ElideMiddle
+                                                    font.pointSize: root.compactFontSize
+                                                }
+
+                                                Label {
+                                                    visible: !!modelData.usedByCount
+                                                    text: modelData.usedByCount + " import" + (modelData.usedByCount === 1 ? "" : "s")
+                                                    color: Kirigami.Theme.disabledTextColor
+                                                    font.pointSize: root.compactSmallFontSize
+                                                }
+
+                                                Label {
+                                                    text: "L" + modelData.line
+                                                    color: Kirigami.Theme.disabledTextColor
+                                                    font.pointSize: root.compactSmallFontSize
+                                                }
+
+                                                Label {
+                                                    text: ">"
+                                                    color: Kirigami.Theme.disabledTextColor
+                                                    font.pointSize: root.compactFontSize
+                                                    opacity: requirementCard.hovered ? 1.0 : 0.7
+                                                }
+                                            }
+                                        }
+
+                                        Label {
+                                            visible: !!modelData.sourcePath
+                                                     && modelData.sourcePath !== project.selectedFileData.path
+                                            Layout.fillWidth: true
+                                            text: root.snippetRelativePath(modelData.sourcePath)
+                                            color: Kirigami.Theme.disabledTextColor
+                                            elide: Text.ElideMiddle
+                                            font.pointSize: root.compactSmallFontSize
+                                        }
+                                    }
+
+                                    id: requirementCard
                                 }
                             }
                         }
@@ -1034,33 +1147,35 @@ Kirigami.ApplicationWindow {
                                 }
 
                                 Kirigami.Separator {
-                                    visible: (project.selectedFileData.dependencies || []).length > 0
+                                    visible: root.requirementsDetailItems().length > 0
                                     Layout.fillWidth: true
                                 }
 
                                 Kirigami.Heading {
-                                    visible: (project.selectedFileData.dependencies || []).length > 0
-                                    text: "Dependencies"
+                                    visible: root.requirementsDetailItems().length > 0
+                                    text: root.hasRequirementsDetailSelection() ? "Selected requirement" : "Dependencies"
                                     level: 3
                                 }
 
                                 Repeater {
-                                    model: project.selectedFileData.dependencies || []
+                                    model: root.requirementsDetailItems()
 
                                     delegate: EntryButton {
                                         required property var modelData
                                         broken: root.isBrokenEntry(modelData)
                                         width: parent.width
                                         text: modelData.type + ": " + modelData.label + (modelData.line ? " (L" + modelData.line + ")" : "")
+                                              + (modelData.usedByCount ? " · " + modelData.usedByCount + " project import" + (modelData.usedByCount === 1 ? "" : "s") : "")
                                         font.pointSize: root.compactSmallFontSize
                                         enabled: !!modelData.snippet || (!!modelData.path && modelData.exists)
                                         onClicked: {
                                             if (modelData.snippet) {
                                                 project.selectSymbolByData({
                                                     "kind": "dependency",
+                                                    "type": modelData.type || "",
                                                     "name": modelData.label || modelData.target || "",
-                                                    "sourcePath": project.selectedFileData.path || "",
-                                                    "sourceLanguage": project.selectedFileData.language || "",
+                                                    "sourcePath": modelData.sourcePath || project.selectedFileData.path || "",
+                                                    "sourceLanguage": modelData.sourceLanguage || project.selectedFileData.language || "",
                                                     "line": modelData.line || 0,
                                                     "snippet": modelData.snippet || "",
                                                     "snippetKind": modelData.snippetKind || "",
@@ -1073,6 +1188,51 @@ Kirigami.ApplicationWindow {
                                             }
                                         }
                                     }
+                                }
+
+                                Repeater {
+                                    model: root.requirementsDetailItems()
+
+                                    delegate: ColumnLayout {
+                                        required property var modelData
+                                        visible: (modelData.usedBy || []).length > 0
+                                        width: parent.width
+
+                                        Kirigami.Separator {
+                                            Layout.fillWidth: true
+                                        }
+
+                                        Label {
+                                            text: "Python imports matching " + (modelData.label || modelData.target || "requirement")
+                                            color: Kirigami.Theme.disabledTextColor
+                                            font.pointSize: root.compactSmallFontSize
+                                        }
+
+                                        Repeater {
+                                            model: modelData.usedBy || []
+                                            delegate: EntryButton {
+                                                required property var modelData
+                                                width: parent.width
+                                                text: (modelData.label || modelData.name || "Python file")
+                                                      + (modelData.line ? " (L" + modelData.line + ")" : "")
+                                                font.pointSize: root.compactSmallFontSize
+                                                onClicked: project.selectSymbolByData(modelData)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Label {
+                                    visible: root.hasRequirementsDetailSelection()
+                                             && project.selectedSymbol.type === "requirement"
+                                             && (project.selectedSymbol.usedBy || []).length === 0
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    text: "No direct Python import of "
+                                          + (project.selectedSymbol.label || project.selectedSymbol.target || "this requirement")
+                                          + " was found in this project. It may still be a build, optional, dynamic, or transitive dependency."
+                                    color: Kirigami.Theme.disabledTextColor
+                                    font.pointSize: root.compactSmallFontSize
                                 }
 
                                 Kirigami.Separator {

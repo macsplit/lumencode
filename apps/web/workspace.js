@@ -161,6 +161,7 @@ globalThis.Workspace = (() => {
       links('Declared in', item.declaredIn, parent);
       if (item.definition) links('Definition', [item.definition], parent);
       links('HTTP routes', item.routes, parent);
+      links('Used in', item.usedBy, parent);
       if (item.target) section('Target', parent).append(node('p', item.target));
       const destination = relative(item.path);
       if (destination && paths.has(destination)) {
