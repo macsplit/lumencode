@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QTextStream>
 #include <QThread>
 
@@ -189,6 +190,16 @@ int main(int argc, char *argv[])
                                     QStringLiteral("With --callers: include unresolved name-only call sites as low-confidence candidates."));
     parser.addOption(looseOption);
 
+    QCommandLineOption linksAtOption(QStringList() << "links-at",
+                                     QStringLiteral("With --index-project and --symbol-name: definitions, call sites, calls and page/route links of the "
+                                                    "symbol at <path>:<line>[:<column>] (1-based), as JSON for editors."),
+                                     QStringLiteral("path:line[:column]"));
+    parser.addOption(linksAtOption);
+
+    QCommandLineOption symbolNameOption(QStringList() << "symbol-name",
+                                        QStringLiteral("With --links-at: the word at that position."), QStringLiteral("name"));
+    parser.addOption(symbolNameOption);
+
     QCommandLineOption routesOption(QStringList() << "routes",
                                     QStringLiteral("With --index-project: every backend route and the client calls that reach it."));
     parser.addOption(routesOption);
@@ -346,6 +357,17 @@ int main(int argc, char *argv[])
                           }
                           return lines.join(QLatin1Char('\n'));
                       });
+            return 0;
+        }
+        if (parser.isSet(linksAtOption)) {
+            static const QRegularExpression position(QStringLiteral(R"(^(.+?):(\d+)(?::(\d+))?$)"));
+            const QRegularExpressionMatch match = position.match(parser.value(linksAtOption));
+            if (!match.hasMatch() || parser.value(symbolNameOption).isEmpty()) {
+                std::cerr << "Error: --links-at needs <path>:<line>[:<column>] and --symbol-name <name>" << std::endl;
+                return 1;
+            }
+            printJson(AgentQueries::linksAt(snapshot, resolveCliPath(match.captured(1), QDir::currentPath()), match.captured(2).toInt(),
+                                            match.captured(3).toInt(), parser.value(symbolNameOption), analyse));
             return 0;
         }
         if (parser.isSet(routesOption)) {

@@ -34,6 +34,19 @@ QVariantList relationsOf(const ProjectIndex::SnapshotPtr &snapshot, const QStrin
 QVariantList searchSymbols(const ProjectIndex::SnapshotPtr &snapshot, const QString &query, const QStringList &kinds = {},
                            const QString &language = QString(), const QString &pathContains = QString(), int limit = 50);
 
+// Everything linked to the symbol `name` as written at `path`:`line` (1-based;
+// `column` only separates same-named calls on one line, 0 = unknown). Made for
+// editors: unlike relationsOf, callers carry the line of the call itself and a
+// call is followed to the definition it resolves to, not to every namesake.
+//   exact        the position identified the symbol; false = matched by name
+//   atDefinition the position is the definition itself
+//   definitions  bodies, prototypes, or the linked file / element / CSS rule
+//   callers      linked call sites; possible = same-named, unresolved ones
+//   calls        what the definition calls; links = page, style and route links
+//   otherSites   calls of a namesake, to be left out of plain text matches
+QVariantMap linksAt(const ProjectIndex::SnapshotPtr &snapshot, const QString &path, int line, int column, const QString &name,
+                    const std::function<QVariantMap(const QString &)> &analyse);
+
 // Every route in the project with the HTTP client calls that reach it.
 QVariantList routes(const ProjectIndex::SnapshotPtr &snapshot);
 
