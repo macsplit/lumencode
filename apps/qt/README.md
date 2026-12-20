@@ -287,6 +287,12 @@ lumencode-cli --index-project . --routes --format text               # backend r
 lumencode-cli --index-project . --search selsym --kind function,method --format text   # ranked: exact, prefix, camelCase initials, substring, fuzzy
 ```
 
+Editors use `--links-at <path>:<line>[:<column>] --symbol-name <word>` (with
+`--index-project`): JSON with the definitions, call sites, possible call sites,
+calls and page/style/route links of the symbol at that position. Callers carry
+the line of the call, and a call leads to the definition it resolves to rather
+than to every namesake. `tools/verify_links_at.py --cli <cli>` checks it.
+
 An outline is roughly an eighth of a full `--dump-file` (a 1,300-line C++
 file: 13 KB of JSON instead of 111 KB, less as text). Two ready-made
 integrations live in `tools/agent/`:

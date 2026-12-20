@@ -1,8 +1,11 @@
 #include "agentqueries.h"
 
+#include <QDateTime>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStringList>
 
 #include <algorithm>
@@ -493,6 +496,392 @@ QVariantList relationsOf(const ProjectIndex::SnapshotPtr &snapshot, const QStrin
         out.append(item);
     }
     return out;
+}
+
+namespace {
+
+bool isTypeLike(const QString &kind)
+{
+    static const QSet<QString> kinds = {
+        QStringLiteral("class"), QStringLiteral("struct"), QStringLiteral("interface"), QStringLiteral("trait"),
+        QStringLiteral("enum"), QStringLiteral("type"), QStringLiteral("protocol"), QStringLiteral("union"),
+        QStringLiteral("component"), QStringLiteral("record"), QStringLiteral("object"),
+    };
+    return kinds.contains(kind);
+}
+
+// `clicked` is one word; an Objective-C selector (setObject:forName:) is
+// reached through any of its parts.
+bool namesMatch(const QString &symbolName, const QString &clicked)
+{
+    return symbolName == clicked
+        || (symbolName.contains(QLatin1Char(':')) && !symbolName.contains(QStringLiteral("::"))
+            && symbolName.split(QLatin1Char(':'), Qt::SkipEmptyParts).contains(clicked));
+}
+
+// Overloads share one target: call sites cannot tell them apart.
+QString targetKey(const ProjectIndex::Definition &definition)
+{
+    return definition.path + QLatin1Char('|') + definition.kind + QLatin1Char('|') + definition.owner + QLatin1Char('|') + definition.name;
+}
+
+// The callee in the calling file itself, which Snapshot::resolve leaves to the
+// parser: a bare call, or a call on the caller's own type.
+const ProjectIndex::Definition *ownCallee(const ProjectIndex::FileFacts &file, const ProjectIndex::CallSite &site)
+{
+    static const QSet<QString> selfNames = {
+        QStringLiteral("this"), QStringLiteral("$this"), QStringLiteral("self"), QStringLiteral("Self"), QStringLiteral("static"),
+        QStringLiteral("Me"), QStringLiteral("cls"),
+    };
+    static const QSet<QString> implicitSelf = {
+        QStringLiteral("java"), QStringLiteral("csharp"), QStringLiteral("cpp"), QStringLiteral("c"), QStringLiteral("swift"),
+        QStringLiteral("objc"), QStringLiteral("vbnet"), QStringLiteral("kotlin"), QStringLiteral("qml"), QStringLiteral("ruby"),
+    };
+    QString qualifier = site.qualifier.trimmed();
+    for (const QString &separator : {QStringLiteral("::"), QStringLiteral("->"), QStringLiteral(".")}) {
+        if (qualifier.endsWith(separator)) {
+            qualifier.chop(separator.size());
+        }
+    }
+    const bool bare = qualifier.isEmpty() || qualifier == QStringLiteral("new");
+    const bool self = selfNames.contains(qualifier);
+    QString callerOwner;
+    for (const ProjectIndex::Definition &definition : file.definitions) {
+        if (definition.key == site.fromKey) {
+            callerOwner = definition.owner;
+            break;
+        }
+    }
+    const ProjectIndex::Definition *found = nullptr;
+    for (const ProjectIndex::Definition &definition : file.definitions) {
+        if (definition.name != site.name || definition.kind == QStringLiteral("scope")) {
+            continue;
+        }
+        const bool member = !definition.owner.isEmpty() && !isTypeLike(definition.kind);
+        if (self ? member && definition.owner == callerOwner
+                 : bare ? !member || (definition.owner == callerOwner && implicitSelf.contains(file.language))
+                        : member && definition.owner == qualifier) {
+            if (!definition.declaration) {
+                return &definition;
+            }
+            found = &definition;
+        }
+    }
+    return found;
+}
+
+// The call site written at `column` of `text`, judged by the receiver before it.
+bool receiverPrecedes(const QString &text, int column, const QString &qualifier)
+{
+    QString before = text.left(column - 1).trimmed();
+    static const QRegularExpression separator(QStringLiteral(R"((\?\.|\.|->|::|\bnew)$)"));
+    const bool qualified = separator.match(before).hasMatch();
+    before.remove(separator);
+    if (qualifier.isEmpty() || qualifier == QStringLiteral("new")) {
+        return !qualified || qualifier == QStringLiteral("new");
+    }
+    QString receiver = qualifier.trimmed();
+    receiver.remove(separator);
+    return qualified && before.trimmed().endsWith(receiver);
+}
+
+} // namespace
+
+QVariantMap linksAt(const ProjectIndex::SnapshotPtr &snapshot, const QString &rawPath, int line, int column, const QString &name,
+                    const std::function<QVariantMap(const QString &)> &analyse)
+{
+    using namespace ProjectIndex;
+    if (!snapshot || name.isEmpty()) {
+        return {};
+    }
+    const QString path = QFileInfo(rawPath).absoluteFilePath();
+    const QVariantMap analysis = augmentAnalysis(analyse(path), snapshot);
+    const QFileInfo info(path);
+    const FileFacts live = factsFromAnalysis(analysis, info.size(), info.lastModified().toMSecsSinceEpoch());
+
+    QStringList text;
+    {
+        QFile file(path);
+        if (file.open(QIODevice::ReadOnly)) {
+            text = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
+        }
+    }
+    const QString lineText = line > 0 && line <= text.size() ? text.at(line - 1) : QString();
+
+    // 1. What the position refers to.
+    QVector<Definition> targets;
+    QSet<QString> targetKeys;
+    auto addTarget = [&](const Definition &definition) {
+        const Definition *resolved = &definition;
+        const auto body = snapshot->definitionForDeclaration.constFind(
+            definition.path + QLatin1Char('|') + definition.kind + QLatin1Char('|') + definition.name);
+        if (definition.declaration && body != snapshot->definitionForDeclaration.constEnd()) {
+            resolved = &snapshot->allDefinitions.at(body.value());
+        }
+        if (!targetKeys.contains(targetKey(*resolved))) {
+            targetKeys.insert(targetKey(*resolved));
+            targets.append(*resolved);
+        }
+    };
+    bool atDefinition = false;
+    for (const Definition &definition : live.definitions) {
+        // A definition may start on the line of its attributes or return type.
+        if (definition.kind != QStringLiteral("scope") && namesMatch(definition.name, name) && line == definition.line) {
+            addTarget(definition);
+            atDefinition = true;
+        }
+    }
+    if (!atDefinition) {
+        QVector<CallSite> sites;
+        for (const CallSite &site : live.callSites) {
+            if (site.line == line && namesMatch(site.name, name)) {
+                sites.append(site);
+            }
+        }
+        if (sites.size() > 1 && column > 0) {
+            QVector<CallSite> here;
+            for (const CallSite &site : std::as_const(sites)) {
+                if (receiverPrecedes(lineText, column, site.qualifier)) {
+                    here.append(site);
+                }
+            }
+            if (!here.isEmpty()) {
+                sites = here;
+            }
+        }
+        for (const CallSite &site : std::as_const(sites)) {
+            Edge edge;
+            if (const Definition *own = ownCallee(live, site)) {
+                addTarget(*own);
+            } else if (snapshot->resolve(path, site, &edge)) {
+                addTarget(edge.to);
+            }
+        }
+    }
+    if (targets.isEmpty()) {
+        // An imported name.
+        for (const Import &import : live.imports) {
+            const auto binding = import.bindings.constFind(name);
+            if (import.path.isEmpty() || binding == import.bindings.constEnd()) {
+                continue;
+            }
+            for (const Definition &definition : snapshot->files.value(import.path).definitions) {
+                if (definition.name == binding.value() && definition.owner.isEmpty()) {
+                    addTarget(definition);
+                }
+            }
+        }
+    }
+    bool exact = !targets.isEmpty();
+
+    // Members the index does not hold (properties, signals, ids, CSS rules).
+    QVector<QVariantMap> localSymbols;
+    std::function<void(const QVariantList &)> collect = [&](const QVariantList &symbols) {
+        for (const QVariant &entry : symbols) {
+            const QVariantMap symbol = entry.toMap();
+            QString symbolName = symbol.value(QStringLiteral("name")).toString();
+            if (symbolName.startsWith(QLatin1Char('#')) || symbolName.startsWith(QLatin1Char('.')) || symbolName.startsWith(QLatin1Char('$'))) {
+                symbolName.remove(0, 1);
+            }
+            if (symbolName == name) {
+                localSymbols.append(symbol);
+            }
+            collect(symbol.value(QStringLiteral("members")).toList());
+        }
+    };
+    if (!exact) {
+        collect(analysis.value(QStringLiteral("symbols")).toList());
+        for (const QVariantMap &symbol : std::as_const(localSymbols)) {
+            atDefinition = atDefinition || symbol.value(QStringLiteral("line")).toInt() == line;
+        }
+        exact = atDefinition;
+    }
+    if (targets.isEmpty() && localSymbols.isEmpty()) {
+        for (const Definition &definition : snapshot->allDefinitions) {
+            if (definition.kind != QStringLiteral("scope") && namesMatch(definition.name, name)) {
+                addTarget(definition);
+            }
+        }
+    }
+
+    // 2. Results, each place once per list.
+    auto place = [&](const QString &label, const QString &kind, const QString &where, int at, const QString &confidence, const QString &via) {
+        return QVariantMap{{QStringLiteral("name"), label}, {QStringLiteral("kind"), kind},
+                           {QStringLiteral("path"), relative(snapshot->root, where)}, {QStringLiteral("line"), at},
+                           {QStringLiteral("confidence"), confidence}, {QStringLiteral("via"), via}};
+    };
+    auto append = [](QVariantList &list, const QVariantMap &item) {
+        for (const QVariant &entry : std::as_const(list)) {
+            const QVariantMap other = entry.toMap();
+            if (other.value(QStringLiteral("path")) == item.value(QStringLiteral("path"))
+                && other.value(QStringLiteral("line")) == item.value(QStringLiteral("line"))) {
+                return;
+            }
+        }
+        list.append(item);
+    };
+    QVariantList definitions, callers, possible, calls, links, otherSites;
+    const QString byName = exact ? QStringLiteral("high") : QStringLiteral("name");
+    auto qualifiedName = [](const Definition &definition) {
+        return (definition.owner.isEmpty() ? definition.name : definition.owner + QLatin1Char('.') + definition.name) + definition.signature;
+    };
+    for (const Definition &target : std::as_const(targets)) {
+        append(definitions, place(qualifiedName(target), target.kind, target.path, target.line, byName, QString()));
+        for (int index : snapshot->declarationsForDefinition.value(target.path + QLatin1Char('|') + target.kind + QLatin1Char('|') + target.name)) {
+            const Definition &declaration = snapshot->allDefinitions.at(index);
+            if (declaration.owner == target.owner) {
+                append(definitions, place(qualifiedName(declaration), target.kind, declaration.path, declaration.line, byName, QStringLiteral("declaration")));
+            }
+        }
+    }
+    for (const QVariantMap &symbol : std::as_const(localSymbols)) {
+        append(definitions, place(symbol.value(QStringLiteral("name")).toString(), symbol.value(QStringLiteral("kind")).toString(), path,
+                                  symbol.value(QStringLiteral("line")).toInt(), QStringLiteral("high"), QString()));
+    }
+
+    // Callers: every call site is linked, a namesake's, or unresolved.
+    QSet<QString> linkedCallers; // path|caller line, to merge the parser's own relations
+    QStringList paths = snapshot->files.keys();
+    paths.sort();
+    for (const QString &filePath : std::as_const(paths)) {
+        const FileFacts &file = filePath == path ? live : snapshot->files.constFind(filePath).value();
+        for (const CallSite &site : file.callSites) {
+            bool sameName = namesMatch(site.name, name);
+            for (const Definition &target : std::as_const(targets)) {
+                sameName = sameName || site.name == target.name;
+            }
+            // An import alias calls the target under another name.
+            bool aliased = false;
+            for (int index = 0; !sameName && !aliased && index < file.imports.size(); ++index) {
+                const auto binding = file.imports.at(index).bindings.constFind(site.name);
+                aliased = binding != file.imports.at(index).bindings.constEnd() && namesMatch(binding.value(), targets.isEmpty() ? name : targets.first().name);
+            }
+            if (!sameName && !aliased) {
+                continue;
+            }
+            const QString caller = site.fromName.isEmpty() ? QStringLiteral("(top level)") : site.fromName;
+            Edge edge;
+            const Definition *callee = ownCallee(file, site);
+            const bool own = callee != nullptr;
+            if (!own && snapshot->resolve(filePath, site, &edge)) {
+                callee = &edge.to;
+            }
+            QString key;
+            if (callee) {
+                key = targetKey(*callee);
+                const auto body = snapshot->definitionForDeclaration.constFind(
+                    callee->path + QLatin1Char('|') + callee->kind + QLatin1Char('|') + callee->name);
+                if (callee->declaration && body != snapshot->definitionForDeclaration.constEnd()) {
+                    key = targetKey(snapshot->allDefinitions.at(body.value()));
+                }
+            }
+            if (!callee) {
+                if (sameName) {
+                    append(possible, place(caller, site.fromKind, filePath, site.line, QStringLiteral("unresolved"), site.qualifier));
+                }
+            } else if (targetKeys.contains(key)) {
+                linkedCallers.insert(filePath + QLatin1Char('|') + QString::number(site.fromLine));
+                append(callers, place(caller, site.fromKind, filePath, site.line, own ? QStringLiteral("high") : edge.confidence,
+                                      own ? QStringLiteral("same file") : edge.via));
+            } else if (sameName) {
+                append(otherSites, QVariantMap{{QStringLiteral("path"), relative(snapshot->root, filePath)}, {QStringLiteral("line"), site.line}});
+            }
+        }
+    }
+
+    // What only the analysis knows: HTML handlers, route clients, signal
+    // handlers as callers; and the definition's own calls, routes included.
+    auto absolutePath = [](const QVariantMap &relation, const QString &fallback) {
+        const QString value = relation.value(QStringLiteral("path")).toString();
+        return value.isEmpty() ? fallback : QFileInfo(value).absoluteFilePath();
+    };
+    auto addRelations = [&](const QVariantMap &symbol, const QString &where) {
+        for (const QVariant &entry : symbol.value(QStringLiteral("calledBy")).toList()) {
+            const QVariantMap relation = entry.toMap();
+            const QString from = absolutePath(relation, where);
+            const int at = relation.value(QStringLiteral("line")).toInt();
+            if (!linkedCallers.contains(from + QLatin1Char('|') + QString::number(at))) {
+                append(callers, place(relation.value(QStringLiteral("name")).toString(), relation.value(QStringLiteral("kind")).toString(), from, at,
+                                      relation.value(QStringLiteral("confidence")).toString(), relation.value(QStringLiteral("detail")).toString()));
+            }
+        }
+        for (const QVariant &entry : symbol.value(QStringLiteral("calls")).toList()) {
+            const QVariantMap relation = entry.toMap();
+            append(calls, place(relation.value(QStringLiteral("name")).toString(), relation.value(QStringLiteral("kind")).toString(),
+                                absolutePath(relation, where), relation.value(QStringLiteral("line")).toInt(),
+                                relation.value(QStringLiteral("confidence")).toString(), QString()));
+        }
+    };
+    if (exact) {
+        for (const Definition &target : std::as_const(targets)) {
+            const QVariantMap source = target.path == path ? analysis : augmentAnalysis(analyse(target.path), snapshot);
+            addRelations(findSymbol(source.value(QStringLiteral("symbols")).toList(), target), target.path);
+        }
+    }
+    for (const QVariantMap &symbol : std::as_const(localSymbols)) {
+        addRelations(symbol, path);
+    }
+
+    // 3. Page, style, import and route links of this position.
+    auto addFileLink = [&](const QVariantMap &link, const QString &kind) {
+        const QString target = link.value(QStringLiteral("path")).toString();
+        if (target.isEmpty() || !QFileInfo(target).isFile()) {
+            return;
+        }
+        // A link found in this file carries its own line, not the target's.
+        const bool outgoing = QFileInfo(link.value(QStringLiteral("sourcePath")).toString()).absoluteFilePath() == path;
+        const int linkLine = link.value(QStringLiteral("line")).toInt();
+        const QString label = link.value(QStringLiteral("label"), link.value(QStringLiteral("target"))).toString();
+        const QString first = label.section(QLatin1Char(' '), 0, 0);
+        const bool named = first == QLatin1Char('#') + name || first == QLatin1Char('.') + name;
+        if (named || (outgoing && linkLine == line)) {
+            append(links, place(label, kind, target, outgoing ? 1 : linkLine, link.value(QStringLiteral("confidence")).toString(), QString()));
+        }
+    };
+    for (const QVariant &link : analysis.value(QStringLiteral("quickLinks")).toList()) {
+        addFileLink(link.toMap(), QStringLiteral("link"));
+    }
+    for (const QVariant &link : analysis.value(QStringLiteral("dependencies")).toList()) {
+        addFileLink(link.toMap(), QStringLiteral("import"));
+    }
+    const QVariantMap css = analysis.value(QStringLiteral("cssSummary")).toMap();
+    for (const QString &field : {QStringLiteral("matchedClasses"), QStringLiteral("scriptAppliedClasses")}) {
+        for (const QVariant &entry : css.value(field).toList()) {
+            const QVariantMap item = entry.toMap();
+            if (item.value(QStringLiteral("name")).toString() == name) {
+                append(links, place(QLatin1Char('.') + name, field == QStringLiteral("matchedClasses") ? QStringLiteral("css rule") : QStringLiteral("script"),
+                                    item.value(QStringLiteral("path")).toString(), item.value(QStringLiteral("line")).toInt(), QStringLiteral("high"),
+                                    item.value(QStringLiteral("via")).toString()));
+            }
+        }
+    }
+    auto addRoutes = [&](const QString &owner, const QString &related, const QString &kind) {
+        for (const QVariant &entry : analysis.value(owner).toList()) {
+            const QVariantMap item = entry.toMap();
+            if (item.value(QStringLiteral("line")).toInt() != line) {
+                continue;
+            }
+            for (const QVariant &other : item.value(related).toList()) {
+                const QVariantMap relation = other.toMap();
+                append(links, place(relation.value(QStringLiteral("name")).toString(), kind, relation.value(QStringLiteral("path")).toString(),
+                                    relation.value(QStringLiteral("line")).toInt(), relation.value(QStringLiteral("confidence")).toString(), QString()));
+            }
+        }
+    };
+    addRoutes(QStringLiteral("httpCalls"), QStringLiteral("routes"), QStringLiteral("route"));
+    addRoutes(QStringLiteral("routes"), QStringLiteral("calledFrom"), QStringLiteral("route client"));
+    if (live.language == QStringLiteral("qml") && name.at(0).isUpper()) {
+        for (const QString &filePath : std::as_const(paths)) {
+            if (QFileInfo(filePath).fileName() == name + QStringLiteral(".qml")) {
+                append(links, place(name, QStringLiteral("qml component"), filePath, 1, QStringLiteral("medium"), QString()));
+            }
+        }
+    }
+
+    return {{QStringLiteral("symbol"), name}, {QStringLiteral("root"), snapshot->root}, {QStringLiteral("exact"), exact},
+            {QStringLiteral("atDefinition"), atDefinition}, {QStringLiteral("definitions"), definitions},
+            {QStringLiteral("callers"), callers}, {QStringLiteral("possible"), possible}, {QStringLiteral("calls"), calls},
+            {QStringLiteral("links"), links}, {QStringLiteral("otherSites"), otherSites}};
 }
 
 QVariantList routes(const ProjectIndex::SnapshotPtr &snapshot)
